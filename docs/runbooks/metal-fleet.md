@@ -120,6 +120,148 @@ Baseline is a monthly commitment, so it's deliberate:
    `host-bootstrap.sh`) with `METAL_HOST_ID` set to the baseline id.
 3. Confirm it registers (admin panel drift clears; `metal.host.up` shows it).
 
+## Control-plane auth (`METAL_AUTH_MODE`)
+
+The agent API on `:9900` is bound to `0.0.0.0` on hosts with public IPs, so
+every control route is reachable from the internet. `METAL_AUTH_MODE` decides
+what happens to a request that does not present the control-plane bearer:
+
+| Mode | Behaviour |
+| --- | --- |
+| `observe` (default) | Serve it, but count it. Deploying this changes nothing. |
+| `enforce` | `401`. |
+| `off` | Do not check. Escape hatch only. |
+
+The token is `METAL_REGISTER_TOKEN` in `/etc/metal-agent.env` — the same value
+the agent already uses for its heartbeat, and the same value the API sends as
+`SHOGO_INTERNAL_SECRET`.
+
+**Loopback is exempt**, so everything in this runbook that runs on the host
+(`curl localhost:9900/...`) keeps working under `enforce`. Calling an agent
+across the network needs the header:
+
+```bash
+TOKEN=$(ssh root@<host> 'grep ^METAL_REGISTER_TOKEN= /etc/metal-agent.env | cut -d= -f2-')
+curl -s -H "Authorization: Bearer $TOKEN" http://<host>:9900/vms
+```
+
+`/healthz` is always open (it is the liveness probe), and guest hydrate pulls
+carry their own single-use token, so neither is affected.
+
+### Before flipping a host to `enforce`
+
+Check that nothing is still calling without a credential. Non-zero means a
+caller would start getting 401s — find it before enforcing, do not enforce and
+wait for the pager:
+
+```bash
+ssh root@<host> 'curl -s localhost:9900/metrics | grep metal_control_unauthenticated_total'
+```
+
+Expect no output at all once every caller is credentialed. The `reason` label
+separates the cases: `missing` (no header — most likely a caller we forgot),
+`mismatch` (wrong token — a version skew or a stale env file), `unconfigured`
+(this host has no token and would refuse everyone).
+
+### Flipping, and rolling back
+
+```bash
+ssh root@<host> "sed -i '/^METAL_AUTH_MODE=/d' /etc/metal-agent.env && \
+  echo 'METAL_AUTH_MODE=enforce' >> /etc/metal-agent.env && systemctl restart metal-agent"
+```
+
+Rollback is the same command with `observe`, and it is the first thing to try
+if control-plane calls start failing after a flip. A restart keeps assigned VMs
+alive (`KillMode=process`), so this costs no user-visible resumes. Verify:
+
+```bash
+ssh root@<host> 'journalctl -u metal-agent -n 5 | grep "control auth"'
+curl -s -o /dev/null -w '%{http_code}\n' http://<host>:9900/vms   # 401 once enforcing
+```
+
+### Packet filter (`METAL_CTRL_ALLOW_CIDR`)
+
+Underneath the bearer. Set it to the control-plane egress IPs, comma-separated,
+and the agent installs a `SHOGO-CTRL` chain on restart. Empty (the default)
+means no filter.
+
+```bash
+ssh root@<host> "sed -i '/^METAL_CTRL_ALLOW_CIDR=/d' /etc/metal-agent.env && \
+  echo 'METAL_CTRL_ALLOW_CIDR=129.80.99.116/32,92.5.64.210/32' >> /etc/metal-agent.env && \
+  systemctl restart metal-agent"
+ssh root@<host> 'iptables -L SHOGO-CTRL -n -v'
+```
+
+List **both** regions on every host: project deletion calls `/destroy` on every
+host holding the project, so a US-only rule on a Frankfurt host silently breaks
+cleanup. Loopback and the guest TAP supernet are added automatically and are
+not configurable — the guest rule is what keeps `/hydrate-stream` working, and
+omitting it breaks every cold boot on the host.
+
+Only port 9900 is filtered; SSH is untouched, so a bad allowlist is recoverable.
+Rollback is to clear the variable and restart, which removes the chain:
+
+```bash
+ssh root@<host> "sed -i 's|^METAL_CTRL_ALLOW_CIDR=.*|METAL_CTRL_ALLOW_CIDR=|' /etc/metal-agent.env && \
+  systemctl restart metal-agent"
+```
+
+Per-rule packet counts are the fastest way to see what the filter is doing —
+a climbing count on the final `DROP` with a legitimate source is the signal
+that an allowlist entry is missing:
+
+```bash
+ssh root@<host> 'iptables -L SHOGO-CTRL -n -v --line-numbers'
+```
+
+### Production rollout (staging is already enforcing + filtered)
+
+Staging (`72.46.85.83`) runs `enforce` with the filter on. Production is still
+open: as of this writing all four hosts predate the auth code, and the
+production API sends no `Authorization` header at all, because `agentHeaders()`
+used to read only `METAL_REGISTER_TOKEN` and the pods set only
+`SHOGO_INTERNAL_SECRET`. Enforcing before the callers are fixed would 401 one
+hundred percent of control traffic, so the order below is not optional.
+
+1. **Agent code to production.** Run the `Metal node-agent release` workflow
+   with `environment=production-us`, then `production-eu` (each region has its
+   own control plane and channel pointer). Hosts self-update on heartbeat and
+   keep their microVMs across the restart. `METAL_AUTH_MODE` defaults to
+   `observe`, so this refuses nothing — it only starts counting.
+
+2. **Make the control plane send the token.** The code fix is already on `main`
+   and ships with the next release train. To start the soak sooner without one,
+   set `METAL_REGISTER_TOKEN` (to the same value as `SHOGO_INTERNAL_SECRET`) on
+   the production API pods: the currently deployed code reads that name and
+   will credential every control call except `/touch`, which hardcoded its
+   headers and needs the code change. Once the release lands the env var is
+   redundant and can be dropped.
+
+3. **Soak.** Watch the counter on every host until it reads zero for 24h. It
+   must cover the slow callers — a project delete fanning `/destroy` across
+   regions, an admin panel listing `/vms`. `/touch` staying non-zero means
+   step 2's code fix has not landed yet.
+
+   ```bash
+   for h in 152.236.12.71 67.213.118.79 103.219.171.29 109.94.96.189; do
+     echo "== $h"; ssh root@$h 'curl -s localhost:9900/metrics | grep control_unauthenticated'
+   done
+   ```
+
+4. **Enforce, one host at a time**, using the flip above. Verify a real project
+   open against that host before moving to the next.
+
+5. **Filter, one host at a time.** Both egress IPs on *every* host:
+
+   ```
+   METAL_CTRL_ALLOW_CIDR=129.80.99.116/32,92.5.64.210/32
+   ```
+
+   Then watch a real cold boot on that host before continuing. This is the one
+   thing staging could not prove: its cold boots have been failing since a
+   rootfs rebuild left every local snapshot stale, so no guest ever reached
+   `/hydrate-stream` there to exercise the guest-subnet rule end-to-end.
+
 ## Incident triage
 
 ### `MetalFcProcessLeak` — untracked firecracker processes climbing
@@ -131,6 +273,35 @@ reaper should prevent it; if it recurs:
 2. Cordon it from the admin panel (drains, keeps serving live projects).
 3. Recover: `systemctl restart metal-agent` — systemd kills the whole cgroup,
    clearing every orphan. Cache (suspended snapshots) survives the restart.
+
+### `MetalTapExhaustion` — a host's /30 space filling up
+Each microVM takes a `/30` out of `172.16.0.0/16`, so a host has 16384 slots and
+each is held by an `fctap<n>` device. This is the 2026-07 US-region outage: taps
+leaked (removed VMs whose device was never deleted), the allocator ran off the end
+of the `/16`, and `deriveNet` produced `172.16.8282.225/30` — `ip addr add`
+rejected it, every `/assign` 500'd, and project runtimes hung on "starting up…".
+
+Two mechanisms now stand between a leak and that outage: the allocator wraps and
+skips devices present on the host (never returns an out-of-range index), and the
+GC sweep reclaims taps that belong to no VM. So this should only ever be a graph
+to watch, not an incident. If it climbs anyway:
+
+1. Fleet-wide, `metal.host.tap_used_pct` (heartbeat, per `host_id`) says which
+   hosts and how fast. On the host itself,
+   `curl -s localhost:9900/metrics | grep metal_tap` — `metal_taps_in_use` should
+   sit near its VM count (warm + assigned + suspended), and
+   `metal_gc_taps_reclaimed_total` should be flat. In-use far above the VM count
+   with nothing being reclaimed means the sweep is being blocked, not that it is
+   missing work.
+2. Count the devices nothing has open — the sweep's own candidates:
+   `ip -o link show | grep -c 'fctap.*NO-CARRIER'`. Devices WITHOUT `NO-CARRIER`
+   have a live firecracker attached and are never touched.
+3. Reclaim is deliberately slow: two consecutive sweeps must agree, and each takes
+   at most 200. A large backlog drains over several `gcIntervalMs` periods.
+4. Only if you must reclaim by hand, and only for an index with no live VM:
+   `ip link del fctap<n>`. Deleting a device a running guest holds cuts its
+   networking (`Failed to write to tap: File descriptor in bad state`) and the
+   project must be recycled.
 
 ### `MetalHostDiskPressure` — NVMe > 85%
 GC evicting to S3 can't keep up. Cordon the hot host so it stops taking new cold

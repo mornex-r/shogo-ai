@@ -17,11 +17,17 @@
  * snapshots optionally persist to a durable store for cross-host mobility.
  *
  * This is the server behind the `metal` pod-mode added to resolveProjectPodUrl
- * in Phase 4. Auth (bearer over the WireGuard mesh) is added there.
+ * in Phase 4. Every route above except /healthz requires the control-plane
+ * bearer, gated by METAL_AUTH_MODE — see auth.ts for the decision table and why
+ * it ships defaulting to observe rather than enforcing on arrival.
  */
 
+import { type AuthMode, bucketPath, decideControlAuth, parseAuthMode } from './auth'
 import { config } from './config'
-import { metrics } from './metrics'
+import { ControlFirewall } from './control-firewall'
+import { type GuardedInterval, guardedInterval } from './guarded-interval'
+import { HYDRATE_STREAM_PREFIX } from './hydrate-proxy'
+import { M, metrics } from './metrics'
 import { MetalWarmPool } from './pool'
 import { PortForward } from './port-forward'
 import { reportPlacement, startRegistration } from './register'
@@ -33,6 +39,18 @@ const pool = new MetalWarmPool()
 const fwd = new PortForward()
 if (fwd.enabled) console.log(`[metal-agent] public port-forward on: ${config.publicHost}:${config.fwdPortBase}-${config.fwdPortBase + config.fwdPortSpan - 1} allow=${config.fwdAllowCidr || 'any'}`)
 
+// Packet filter on our own control port, under the METAL_AUTH_MODE bearer.
+// Applied before the pool starts so there is no window where the port is open
+// wider than intended, and never fatal: a host that cannot run iptables should
+// still serve its projects rather than fail to boot.
+const ctrlFirewall = new ControlFirewall()
+try {
+  ctrlFirewall.apply()
+  console.log(`[metal-agent] control firewall: ${ctrlFirewall.describe()}`)
+} catch (err: any) {
+  console.error(`[metal-agent] control firewall FAILED to apply (port stays open): ${err?.message ?? err}`)
+}
+
 async function json(req: Request): Promise<any> {
   try {
     return await req.json()
@@ -41,16 +59,63 @@ async function json(req: Request): Promise<any> {
   }
 }
 
+const authMode: AuthMode = parseAuthMode(process.env.METAL_AUTH_MODE)
+
+/**
+ * Throttle for the uncredentialed-request log line, keyed by path+reason.
+ *
+ * :9900 faces the internet, so this line is reachable by anyone with a port
+ * scanner. Unthrottled it is a way to fill the host's disk through journald,
+ * and it would bury the message that matters — the control plane call that is
+ * still missing its token during a rollout. The counter is exact; the log only
+ * needs to be legible.
+ */
+const AUTH_LOG_INTERVAL_MS = 60_000
+const authLoggedAt = new Map<string, number>()
+function logUnauthenticated(pathLabel: string, reason: string, peerIp: string | null): void {
+  const key = `${pathLabel}|${reason}`
+  const now = Date.now()
+  const last = authLoggedAt.get(key) ?? 0
+  if (now - last < AUTH_LOG_INTERVAL_MS) return
+  authLoggedAt.set(key, now)
+  const verb = authMode === 'enforce' ? 'refused' : 'allowed (observe)'
+  console.warn(`[metal-agent] control auth ${verb}: path=${pathLabel} reason=${reason} peer=${peerIp ?? 'unknown'}`)
+}
+
 const server = Bun.serve({
   hostname: config.listenHost,
   port: config.listenPort,
-  async fetch(req) {
+  async fetch(req, srv) {
     const url = new URL(req.url)
     const path = url.pathname
     try {
+      const peerIp = srv.requestIP(req)?.address ?? null
+      const auth = decideControlAuth({
+        mode: authMode,
+        path,
+        authorization: req.headers.get('authorization'),
+        expectedToken: config.registerToken,
+        peerIp,
+      })
+      if (auth.suspicious) {
+        const pathLabel = bucketPath(path)
+        metrics.inc(`${M.controlUnauthenticated}{path="${pathLabel}",reason="${auth.reason}"}`)
+        logUnauthenticated(pathLabel, auth.reason, peerIp)
+      }
+      if (!auth.allow) return Response.json({ error: 'unauthorized' }, { status: 401 })
+
       if (path === '/healthz') return Response.json({ ok: true })
       if (path === '/vms') return Response.json(pool.status())
       if (path === '/metrics') return new Response(metrics.prometheus(), { headers: { 'Content-Type': 'text/plain; version=0.0.4' } })
+
+      // A guest redeeming a hydrate grant. Not part of the control-plane API:
+      // the caller is a local guest over its tap, and the bearer token this
+      // API is otherwise protected by lives inside the guest we are about to
+      // populate. The unguessable single-use token in the path, pinned to the
+      // guest it was minted for, is the credential — see `hydrate-proxy`.
+      if (path.startsWith(HYDRATE_STREAM_PREFIX) && req.method === 'GET') {
+        return pool.hydrateProxy.serve(path, srv.requestIP(req)?.address ?? null)
+      }
 
       if (path === '/assign' && req.method === 'POST') {
         const { projectId, env } = await json(req)
@@ -150,6 +215,10 @@ const server = Bun.serve({
 })
 
 console.log(`[metal-agent] listening on http://${config.listenHost}:${server.port}`)
+console.log(
+  `[metal-agent] control auth: ${authMode}` +
+    (config.registerToken ? '' : ' (NO TOKEN CONFIGURED — enforce would refuse every non-loopback caller)'),
+)
 console.log('[metal-agent] warming pool...')
 pool.start().then(
   (adoption) => {
@@ -207,10 +276,14 @@ if (config.serialWatch) {
 
 // Idle reaper: fold real guest traffic into idleness (activity poll), then
 // quiesce + snapshot assigned VMs that have gone quiet (free host RAM).
-let reaper: ReturnType<typeof setInterval> | null = null
+let reaper: GuardedInterval | null = null
 if (config.idleSuspendMs > 0) {
   console.log(`[metal-agent] idle-suspend on: idleMs=${config.idleSuspendMs} scan=${config.reapIntervalMs}ms store=${config.snapStore}`)
-  reaper = setInterval(() => {
+  // Guarded: a pass is sequential and each suspend backs up source + writable
+  // state to S3, quiesces, then snapshots, so on a host holding ~130 VMs one pass
+  // runs far longer than the 15s scan. See `guardedInterval` for what overlapping
+  // passes did to production.
+  reaper = guardedInterval('idle reaper', config.reapIntervalMs, () =>
     // Liveness sweep FIRST: clear any assigned VM whose firecracker process has
     // died. A continuously wake-polled dead VM never goes idle (each poll bumps
     // lastTouchedAt), so the idle reaper below can't help — this is the only
@@ -229,17 +302,14 @@ if (config.idleSuspendMs > 0) {
       .catch((err) => console.error('[metal-agent] dead-vm reap error:', err?.message ?? err))
       .then(() => pool.pollActivity().catch(() => {}))
       .then(() => pool.reapIdle())
-      .then(
-        (ids) => {
-          for (const id of ids) {
-            fwd.remove(id)
-            reportPlacement('suspended', id)
-          }
-          if (ids.length) console.log(`[metal-agent] idle-suspended: ${ids.join(', ')}`)
-        },
-        (err) => console.error('[metal-agent] reaper error:', err?.message ?? err),
-      )
-  }, config.reapIntervalMs)
+      .then((ids) => {
+        for (const id of ids) {
+          fwd.remove(id)
+          reportPlacement('suspended', id)
+        }
+        if (ids.length) console.log(`[metal-agent] idle-suspended: ${ids.join(', ')}`)
+      }),
+  )
 }
 
 // GC sweep: reclaim orphans + evict LRU suspended snapshots under disk pressure
@@ -259,6 +329,14 @@ if (config.gcIntervalMs > 0) {
     } catch (err: any) {
       console.error('[metal-agent] orphan-proc reap error:', err?.message ?? err)
     }
+    // Reclaim leaked tap devices, which each hold a /30 out of a finite space
+    // (16384 per host). Runs before the disk GC because exhausting it fails
+    // every new VM outright, and it fills silently.
+    try {
+      pool.reapOrphanTaps()
+    } catch (err: any) {
+      console.error('[metal-agent] orphan-tap reap error:', err?.message ?? err)
+    }
     // Reclaim leaked dm devices / loops / CoW files from teardown races (bounded
     // per sweep so a large backlog drains gradually without stalling the timer).
     try {
@@ -270,6 +348,10 @@ if (config.gcIntervalMs > 0) {
     pool.gcSweep().then(
       (report) => {
         for (const id of report.evicted) reportPlacement(report.durableRemoved.includes(id) ? 'cold' : 'evicted', id)
+        // Same shape as an LRU eviction from the registry's point of view: the
+        // local copy is gone, the durable one is not. Told promptly so routing
+        // stops preferring this host for a snapshot it can no longer restore.
+        for (const id of report.staleReclaimed) reportPlacement('evicted', id)
       },
       (err) => console.error('[metal-agent] gc error:', err?.message ?? err),
     )
@@ -296,6 +378,29 @@ if (config.publishDataBucket && config.publishDataExportIntervalMs > 0) {
   }, config.publishDataExportIntervalMs)
 }
 
+// Writable-state exporter: periodically persist EVERY live microVM's database
+// and uploads to `{projectId}/project-data.tar.gz`. This is the durability that
+// makes a snapshot loss survivable — a golden-rootfs rebuild invalidates every
+// snapshot at once, and the cold boot that follows restores source only, so
+// without this the user's runtime data is destroyed. Host-side; best-effort;
+// unchanged databases are skipped by content hash.
+let projectDataExporter: GuardedInterval | null = null
+if (config.projectDataExportIntervalMs > 0) {
+  console.log(
+    `[metal-agent] writable-state export on: interval=${config.projectDataExportIntervalMs}ms`,
+  )
+  // Guarded: a sweep across every live VM can outlast the interval on a busy
+  // host (each project may snapshot a database and upload it).
+  projectDataExporter = guardedInterval(
+    'writable-state export',
+    config.projectDataExportIntervalMs,
+    () =>
+      pool.exportAllProjectData().then((n) => {
+        if (n) console.log(`[metal-agent] exported writable state for ${n} project(s)`)
+      }),
+  )
+}
+
 // Graceful shutdown for rolling deploys. systemd is configured `KillMode=process`
 // so it signals ONLY this agent; the firecracker children keep running. We must
 // therefore NOT tear down the live data path: leave assigned VMs and their DNAT
@@ -306,9 +411,10 @@ process.on('SIGTERM', async () => {
   console.log('[metal-agent] SIGTERM: graceful restart — keeping assigned microVMs + forwards alive')
   stopRegistration()
   serialWatcher?.stop()
-  if (reaper) clearInterval(reaper)
+  reaper?.stop()
   if (gc) clearInterval(gc)
   if (pubDataExporter) clearInterval(pubDataExporter)
+  projectDataExporter?.stop()
   await pool.prepareForRestart().catch(() => {})
   process.exit(0)
 })

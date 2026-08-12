@@ -4,9 +4,7 @@
 /**
  * Metal Warm Pool Controller — the control-plane (apps/api) side of the
  * cloud-agnostic Firecracker substrate (see the Cloud Firecracker snapshots
- * plan). It is the `metal` analog of:
- *   - warm-pool-controller.ts   (Knative pods)
- *   - vm-warm-pool-controller.ts (desktop VMs, getVMProjectUrl)
+ * plan). It is the `metal` analog of warm-pool-controller.ts (Knative pods).
  *
  * Unlike those two, the pool lives OFF-cluster on bare-metal hosts (Latitude.sh
  * pilot) reached over the WireGuard mesh. Each host runs apps/metal-agent, which:
@@ -105,6 +103,17 @@ const hostDiskFreeGauge = meter.createObservableGauge('metal.host.disk_free_byte
 const hostCacheCountGauge = meter.createObservableGauge('metal.host.cache_local_count', {
   description: 'Locally cached suspended-project snapshots on a metal host',
 })
+// Per-VM /30 consumption. A host has 16384 tap slots and nothing degrades as they
+// fill — until the last one goes and every /assign there fails, which is how the
+// July US-region outage started. The node-agent GC reclaims leaked devices, so
+// this only climbs if the leak outruns it: the one leading indicator for that
+// failure, and it exists nowhere else (the agent's local /metrics needs SSH).
+const hostTapsInUseGauge = meter.createObservableGauge('metal.host.taps_in_use', {
+  description: 'Tap devices (one /30 each) occupied on a metal host',
+})
+const hostTapUsedPctGauge = meter.createObservableGauge('metal.host.tap_used_pct', {
+  description: 'Percent of a metal host tap/address-space capacity in use (100% = no new VMs)',
+})
 // Assigned-set decomposition by liveness class (see MetalHostRegistration.load.
 // liveness). These sum to metal.host.assigned and answer "of the N running VMs,
 // how many have real users vs an agent turn vs are just in the idle tail" — the
@@ -150,6 +159,13 @@ function ensureFleetGauges(): void {
           obs.observe(hostDiskFreeGauge, h.disk.freeBytes, attrs)
           obs.observe(hostCacheCountGauge, h.disk.localCount, attrs)
         }
+        // Absent on agents predating tap reporting; a zero would read as a
+        // pristine host rather than "no data", which is the wrong way to be
+        // wrong about an address space filling up.
+        if (h.load?.taps && h.load.taps.capacity > 0) {
+          obs.observe(hostTapsInUseGauge, h.load.taps.inUse, attrs)
+          obs.observe(hostTapUsedPctGauge, (h.load.taps.inUse / h.load.taps.capacity) * 100, attrs)
+        }
         // Only emit the liveness decomposition when the host actually reported
         // it — a zero would otherwise be indistinguishable from "old agent not
         // reporting", masking rollout progress on the dashboard.
@@ -171,6 +187,8 @@ function ensureFleetGauges(): void {
       hostDiskUsedGauge,
       hostDiskFreeGauge,
       hostCacheCountGauge,
+      hostTapsInUseGauge,
+      hostTapUsedPctGauge,
       hostAppActiveGauge,
       hostAgentActiveGauge,
       hostIdleTailGauge,
@@ -204,6 +222,13 @@ export interface MetalHostRegistration {
      * report no per-class activity, so the agent buckets them as idleTail).
      */
     liveness?: { appActive: number; agentActive: number; idleTail: number }
+    /**
+     * Per-VM /30 consumption: `inUse` tap devices out of `capacity` (16384 on the
+     * standard 172.16.0.0/16 base). Absent on agents predating tap reporting.
+     * Watch the ratio — a host at 100% cannot start another VM, and it gets there
+     * silently unless leaked devices are being reclaimed faster than they appear.
+     */
+    taps?: { inUse: number; capacity: number }
   }
   /** NVMe cache scalars (Phase 5). Absent on older agents → treated as headroom. */
   disk?: { totalBytes: number; freeBytes: number; usedPct: number; cacheBytes: number; localCount: number }
@@ -219,6 +244,38 @@ interface HostEntry extends MetalHostRegistration {
 /** A host is considered live if it heartbeat within this window. */
 const HOST_TTL_MS = parseInt(process.env.METAL_HOST_TTL_MS || '90000', 10)
 const ASSIGN_TIMEOUT_MS = parseInt(process.env.METAL_ASSIGN_TIMEOUT_MS || '30000', 10)
+
+/**
+ * Did this assign fail because we stopped waiting, rather than because the host
+ * refused us?
+ *
+ * The distinction decides whether the project may be placed elsewhere. A
+ * refusal (connection refused, 5xx, dead host) means this host does not have
+ * the project and another one should take it. A timeout means we do not know —
+ * and since the agent carries on booting regardless, assuming failure is how
+ * duplicates get created.
+ *
+ * `AbortSignal.timeout()` rejects with a DOMException named `TimeoutError`;
+ * an aborted fetch surfaces as `AbortError`; undici/node socket timeouts use
+ * the `ETIMEDOUT`/`UND_ERR_*` codes. Match on all of them rather than on
+ * message text, which varies by runtime.
+ */
+export function isAssignTimeout(err: unknown): boolean {
+  const e = err as { name?: string; code?: string; cause?: { name?: string; code?: string } } | null
+  if (!e) return false
+  const name = e.name ?? e.cause?.name
+  const code = e.code ?? e.cause?.code
+  return (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    name === 'HeadersTimeoutError' ||
+    name === 'BodyTimeoutError' ||
+    code === 'ETIMEDOUT' ||
+    code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    code === 'UND_ERR_BODY_TIMEOUT' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT'
+  )
+}
 /** Hosts at/above this used% are de-prioritized for NEW cold placements (GC pressure). */
 const DISK_HIGH_PCT = parseInt(process.env.METAL_DISK_HIGH_PCT || '85', 10)
 /**
@@ -555,6 +612,36 @@ export class MetalWarmPoolController {
             lastErr = err
             this.stats.hostErrors++
             hostErrorCounter.add(1, { host: host.hostId })
+
+            // A timeout is not a failure, it is an unfinished boot.
+            //
+            // The agent does not abandon the assign when we stop listening — it
+            // finishes hydrating and ends up owning a live VM. Treating that as
+            // "this host is broken", clearing the placement and assigning the
+            // next host is precisely how one project comes to be assigned on
+            // two hosts at once, each accumulating a divergent workspace and
+            // racing to write the same S3 keys on suspend.
+            //
+            // It bites hardest exactly when it hurts most: a cold boot after a
+            // runtime image change has to pull the archive and rebuild, which
+            // routinely outlasts ASSIGN_TIMEOUT_MS, so the slowest projects are
+            // the ones that get duplicated. Record this host as the owner —
+            // it is the one bringing the project up — and let the caller retry
+            // into it rather than scattering the project across the fleet.
+            if (isAssignTimeout(err)) {
+              this.projectHost.set(projectId, host.hostId)
+              void this.registry.setPlacement(projectId, host.hostId, 'local').catch(() => {})
+              this.urlCache.delete(projectId)
+              if (gotLease) void this.registry.releaseLease(projectId, this.holderId).catch(() => {})
+              console.warn(
+                `[MetalPool] assign on host ${host.hostId} for ${projectId} did not answer within ` +
+                  `${ASSIGN_TIMEOUT_MS}ms — still booting there; keeping placement instead of failing over`,
+              )
+              span.setAttribute('resolve.method', 'assign_timeout')
+              span.setStatus({ code: SpanStatusCode.ERROR, message: 'assign timed out' })
+              throw err
+            }
+
             // Drop stickiness/placement/cache so we don't keep hammering a dead host.
             if (this.projectHost.get(projectId) === host.hostId) this.projectHost.delete(projectId)
             this.urlCache.delete(projectId)
@@ -593,11 +680,26 @@ export class MetalWarmPoolController {
     }
   }
 
-  /** Bearer-over-mesh headers for node-agent control calls. */
+  /**
+   * Bearer-over-mesh headers for node-agent control calls.
+   *
+   * The fallback to `SHOGO_INTERNAL_SECRET` is not a convenience: in production
+   * `METAL_REGISTER_TOKEN` is unset on the API pods, so reading only that name
+   * sent NO Authorization header at all, on every control call, in both regions.
+   * The agents never noticed because they did not check — which is exactly why
+   * :9900 sat open to the internet. Hosts do set `METAL_REGISTER_TOKEN`, and its
+   * value is byte-identical to the API's `SHOGO_INTERNAL_SECRET`, so reading
+   * both names here makes the header correct today with no secret to distribute.
+   *
+   * This mirrors the inbound direction, which has always accepted either name
+   * (`expectedToken()` in routes/metal.ts). Keep the two in step: they are the
+   * same trust relationship viewed from opposite ends.
+   */
   private agentHeaders(): Record<string, string> {
+    const token = process.env.METAL_REGISTER_TOKEN || process.env.SHOGO_INTERNAL_SECRET
     return {
       'Content-Type': 'application/json',
-      ...(process.env.METAL_REGISTER_TOKEN ? { Authorization: `Bearer ${process.env.METAL_REGISTER_TOKEN}` } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     }
   }
 
@@ -881,7 +983,7 @@ export class MetalWarmPoolController {
     try {
       await this.fetchImpl(`http://${host.meshIp}:${host.agentPort}/touch`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.agentHeaders(),
         body: JSON.stringify({ projectId }),
         signal: AbortSignal.timeout(5000),
       })

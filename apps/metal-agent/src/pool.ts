@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Shogo Technologies, Inc.
 
 /**
- * MetalWarmPool — the bare-metal analog of apps/api's VMWarmPoolController and
- * the cloud WarmPoolController. Maintains a pool of pre-booted Firecracker
+ * MetalWarmPool — the bare-metal analog of the cloud WarmPoolController.
+ * Maintains a pool of pre-booted Firecracker
  * microVMs (pool-agent in PROJECT_ID=__POOL__ mode), claims + assigns them via
  * the same POST /pool/assign contract, and adds the substrate's headline
  * capability: suspend-to-snapshot on idle / restore-from-snapshot on open.
@@ -25,13 +25,14 @@ import { existsSync, readdirSync, rmSync, statSync } from 'fs'
 import { join } from 'path'
 import { CacheIndex, type CacheEntry } from './cache-index'
 import { Semaphore, Singleflight } from './concurrency'
+import { HydrateProxy } from './hydrate-proxy'
 import { config } from './config'
 import { allocatedBytes, diskUsage, type DiskUsage } from './disk'
 import { FirecrackerVMManager, type FcVmHandle, type FcSnapshot } from './firecracker-vm-manager'
 import { planEvictions, type EvictionCandidate } from './gc-policy'
 import { LiveRegistry, pidAlive } from './live-registry'
 import { M, metrics } from './metrics'
-import { tapIndex, existingTapIndices } from './net'
+import { tapIndex, existingTapIndices, TAP_NET_CAPACITY, type VmNet } from './net'
 import {
   assertArtifacts,
   computeRootfsIdentity,
@@ -40,12 +41,30 @@ import {
   type SnapshotStore,
 } from './snapshot-store'
 import {
-  fetchWorkspaceArchive,
+  describeWorkspaceArchive,
   uploadWorkspaceArchiveGuarded,
   type BackupWriteOutcome,
-  type WorkspaceArchive,
 } from './workspace-archive'
-import { fetchPublishedDataArchive, uploadPublishedDataArchive } from './published-data-archive'
+import {
+  describePublishedDataArchive,
+  uploadPublishedDataArchive,
+} from './published-data-archive'
+import {
+  describeProjectDataArchive,
+  uploadProjectDataGuarded,
+  type DataLineage,
+  type DataWriteOutcome,
+} from './project-data-archive'
+import type { ArchiveRef } from './archive-ref'
+
+/**
+ * How long a presigned hydrate URL stays valid.
+ *
+ * Matches the guest's own ceiling on a pull, so a URL never outlives the
+ * transfer it was minted for. It is a bearer capability for one object handed
+ * to guest code, so the bound matters more than the convenience.
+ */
+const PRESIGN_TTL_SEC = 30 * 60
 
 export interface PooledVm {
   handle: FcVmHandle
@@ -63,6 +82,29 @@ export interface AssignedVm {
   /** Last activity counter seen from the guest (for the activity poll). */
   lastActivityAt?: number
   /**
+   * Wall-clock (ms) of the last thing a USER did on this VM — an app request, an
+   * agent turn, or a live stream. This is what `reapIdle` gates on, deliberately
+   * NOT `lastTouchedAt` and NOT the guest's catch-all `lastRequestAt`.
+   *
+   * Both of those measure our own machinery, not a user:
+   *   - `lastTouchedAt` answers "did anything ask about this VM", which a
+   *     control-plane routing/status poll satisfies and which the activity poll
+   *     also sets whenever it fails open. Both fire on the reaper's interval, so
+   *     its idle age can never grow past one poll cycle.
+   *   - the guest's `lastRequestAt` counts every request it served, including
+   *     the writable-state and published-data export sweeps that call
+   *     `/pool/export-data` on EVERY assigned VM every 120s. Gating on it was
+   *     the same bug one layer down: production held 202 VMs resident, 67 of
+   *     them sharing `realIdleMs` to the millisecond because one sweep stamped
+   *     them all, while 93 had never served a single app or agent request.
+   *
+   * So this advances only on the guest's own per-class user signals
+   * (`lastAppRequestAt`, `lastAgentRequestAt`, `activeStreams`). Seeded at
+   * assign/resume/adopt so a freshly-placed VM gets a full window before its
+   * first request.
+   */
+  lastRealActivityAt?: number
+  /**
    * Active agent message streams the guest reported at the last activity poll.
    * `> 0` means a live generation is in flight, so the idle reaper must not
    * snapshot the VM away (it would kill the turn). Refreshed each pollActivity.
@@ -70,19 +112,29 @@ export interface AssignedVm {
   activeStreams?: number
   /**
    * Wall-clock (ms) of the last request the guest classified as *app usage* —
-   * an end-user hitting the built app's `/api/*` sidecar. Observability only:
-   * it does NOT gate the idle reaper (which stays on `lastTouchedAt`), but it
-   * lets the fleet distinguish "a live app with real users" from "an editor tab
-   * left open". Undefined until the first app request. Refreshed each poll.
+   * an end-user hitting the built app's `/api/*` sidecar. Together with
+   * `lastAgentRequestAt` this GATES the idle reaper (see `lastRealActivityAt`):
+   * unlike the guest's catch-all `lastRequestAt`, it excludes the host's own
+   * export/activity sweeps, so it means a person actually used the app.
+   * Undefined until the first app request. Refreshed each poll.
    */
   lastAppRequestAt?: number
   /** Guest-reported count of app-usage requests (monotonic). */
   appRequestCount?: number
   /**
    * Wall-clock (ms) of the last *agent chat* turn the guest served (someone
-   * talking to Shogo). Observability companion to `activeStreams`.
+   * talking to Shogo). Gates the reaper alongside `lastAppRequestAt`, and is the
+   * companion to `activeStreams` for a turn that is still in flight.
    */
   lastAgentRequestAt?: number
+  /**
+   * Whether the guest reports the per-class fields at all. An older runtime
+   * image omits them entirely (as opposed to sending `null`, which means
+   * "supported, but it has never happened"). For such a guest the only signal
+   * available is the catch-all `lastRequestAt`, so we fall back to it rather
+   * than suspend a VM that may well be serving real users invisibly.
+   */
+  perClassActivity?: boolean
   /**
    * Always-on (paid instance tier): the idle-suspend reaper must never suspend
    * this VM. Set from the control-plane's `SHOGO_ALWAYS_ON` assign env on every
@@ -124,6 +176,39 @@ export interface AssignedVm {
    * backup write and persisted for adopt-on-restart.
    */
   backupParentEtag?: string
+  /**
+   * ETag of the durable WRITABLE-STATE archive (`project-data.tar.gz`) this
+   * workspace's database descends from. Sent as the `If-Match` precondition,
+   * so the storage layer — not a check we perform first — enforces that this
+   * VM can only replace the exact archive it came from.
+   * Undefined = no proven descent; see `dataUntrustedReason`.
+   */
+  dataParentEtag?: string
+  /**
+   * Set when this workspace's database provenance is known to be BAD: the
+   * writable-state hydrate failed, so the VM is running on whatever database
+   * the source archive happened to contain (usually an empty one). Its exports
+   * are refused outright rather than being sized up and guessed about — an
+   * empty database overwriting a populated archive is the exact shape of the
+   * incident this subsystem exists to prevent.
+   *
+   * Takes precedence over `dataParentEtag`. Holds the human-readable reason so
+   * the refusal log says what actually went wrong.
+   */
+  dataUntrustedReason?: string
+  /**
+   * The guest predates `/pool/export-data` and answers 404. A running VM never
+   * gains the endpoint — only a reboot onto a newer rootfs does, and that
+   * produces a different AssignedVm — so this is permanent for this VM's life
+   * and the periodic exporter skips it entirely. Without this, every VM alive
+   * at rollout re-requests (and re-logs) a 404 on every cycle until it is
+   * recycled, which on a full fleet buries real failures in noise.
+   */
+  dataExportUnsupported?: boolean
+  /** Consecutive transient export failures, for backoff. */
+  dataExportFailures?: number
+  /** Epoch ms before which the periodic exporter should not retry. */
+  dataExportRetryAfter?: number
 }
 
 export interface SuspendedVm {
@@ -140,6 +225,12 @@ export interface SuspendedVm {
    */
   backupEtag?: string
   /**
+   * ETag of the durable writable-state archive current when this snapshot was
+   * taken. Carried back into AssignedVm.dataParentEtag on resume, so a resumed
+   * VM's next export can overwrite the data archive its database derives from.
+   */
+  dataEtag?: string
+  /**
    * Golden-rootfs identity this snapshot was taken against. A Firecracker
    * resume restores the frozen guest RAM verbatim, so it only makes sense on a
    * byte-compatible rootfs; after a rootfs rebuild (new guest code / deps) a
@@ -155,6 +246,13 @@ export interface GcReport {
   triggered: boolean
   evicted: string[]
   durableRemoved: string[]
+  /**
+   * Projects whose local snapshot was dropped because it was taken against a
+   * different golden rootfs and can therefore never be restored here. Reported
+   * separately from `evicted` because it is not a capacity decision — these
+   * were already dead, whatever the disk looked like.
+   */
+  staleReclaimed: string[]
   orphansRemoved: number
   bytesReclaimed: number
   disk: DiskUsage
@@ -170,6 +268,13 @@ export interface GcReport {
 const ORPHAN_GRACE_MS = 180_000
 
 /**
+ * How many unresumable (wrong-rootfs) snapshots one GC sweep may unlink. Lower
+ * than the orphan-device bound because each of these is gigabytes of memory
+ * file rather than a device node.
+ */
+const STALE_RECLAIM_PER_SWEEP = 100
+
+/**
  * How recently a VM must have served end-user *app* traffic to count as
  * "app-active" in the fleet gauges. Generous enough to bridge the gaps between
  * a real user's requests (page loads, API calls) without flapping the bucket,
@@ -177,6 +282,17 @@ const ORPHAN_GRACE_MS = 180_000
  * an observability window — it does not affect suspend/reap decisions.
  */
 const APP_ACTIVE_WINDOW_MS = 120_000
+
+/**
+ * Hard ceiling on a hydrate deadline, whatever the per-MiB budget works out to.
+ *
+ * The guest clamps its own pull at 30 minutes (PULL_MAX_SECONDS in
+ * agent-runtime's hydrate-url handler), so a host budget beyond that buys
+ * nothing: the guest gives up first and the host spends the difference waiting
+ * for an answer it has already been told. Matching the two keeps the failure
+ * attributable to the side that actually decided it.
+ */
+const HYDRATE_BUDGET_CEILING_MS = 30 * 60_000
 
 /**
  * Extract the published subdomain from an assign env when the control plane
@@ -214,10 +330,30 @@ export class MetalWarmPool {
   private openFlight = new Singleflight<OpenResult | null>()
   /** Collapses concurrent suspend calls for the same project. */
   private suspendFlight = new Singleflight<SuspendedVm>()
+  /**
+   * Serializes writable-state exports per project. The periodic exporter and
+   * `suspend()` both export, and two concurrent exports carry the SAME lineage,
+   * so the one that lands second fails its precondition and throws away what is
+   * usually the fresher database.
+   */
+  private dataFlight = new Singleflight<boolean>()
+  /**
+   * Last writable-state change tag the guest reported, per project. Echoed back
+   * on the next export so an unchanged project answers 304 without snapshotting
+   * or packing. In-memory only — a restart just costs one redundant export.
+   */
+  private dataTags = new Map<string, string>()
+  /** Invalidated CoW stores at the last gauge publish, so we log each new one once. */
+  private lastCowInvalid = 0
   /** Caps concurrent heavy NVMe ops (snapshot / restore / store pull|push). */
   private heavy: Semaphore
   /** Single-flight guard for pool fills (see reconcile). */
   private reconciling: Promise<void> | null = null
+  /**
+   * Serves durable archives to guests over the tap link, fetched several parts
+   * at a time. Public because the HTTP server routes redemptions to it.
+   */
+  readonly hydrateProxy: HydrateProxy
 
   constructor(
     private mgr = new FirecrackerVMManager(),
@@ -229,6 +365,19 @@ export class MetalWarmPool {
     this.index = new CacheIndex(cfg.snapDir)
     this.live = new LiveRegistry(cfg.runDir)
     this.heavy = new Semaphore(parseInt(process.env.METAL_HEAVY_CONCURRENCY ?? '2', 10))
+    this.hydrateProxy = new HydrateProxy({
+      partBytes: cfg.hydrateProxyPartBytes,
+      concurrency: cfg.s3GetConcurrency,
+      maxConcurrent: cfg.hydrateProxyMaxConcurrent,
+      // Only the window to REDEEM, which the guest does within a second of
+      // being handed the URL; the transfer itself is unbounded by this because
+      // redeeming consumes the grant. Deliberately far shorter than the
+      // presign TTL: an assign that dies before the guest pulls leaves the
+      // grant holding a slot, and at 30 minutes a dozen such failures would
+      // retire the proxy for the rest of the hour.
+      ttlSec: 120,
+      port: cfg.listenPort,
+    })
   }
 
   /**
@@ -465,9 +614,16 @@ export class MetalWarmPool {
         handle,
         assignedAt: e.assignedAt,
         lastTouchedAt: Date.now(),
+        // Fresh idle window across the restart, like lastTouchedAt: the guest's
+        // real-activity history doesn't survive in the registry, and reaping an
+        // adopted VM on its original assignedAt would suspend the live set on
+        // every rolling deploy.
+        lastRealActivityAt: Date.now(),
         restoredFrom: e.restoredFrom,
         workspaceOrigin: e.workspaceOrigin,
         backupParentEtag: e.backupParentEtag,
+        dataParentEtag: e.dataParentEtag,
+        dataUntrustedReason: e.dataUntrustedReason,
       })
       adoptedIds.add(e.vmId)
       adoptedProjects.push(e.projectId)
@@ -516,6 +672,8 @@ export class MetalWarmPool {
       publishedSubdomain: a.publishedSubdomain,
       workspaceOrigin: a.workspaceOrigin,
       backupParentEtag: a.backupParentEtag,
+      dataParentEtag: a.dataParentEtag,
+      dataUntrustedReason: a.dataUntrustedReason,
       v: 1,
     })
   }
@@ -554,6 +712,7 @@ export class MetalWarmPool {
         lastAccessAt: e.lastAccessAt,
         rootfsIdentity: e.rootfsIdentity,
         backupEtag: e.backupEtag,
+        dataEtag: e.dataEtag,
       })
       n++
     }
@@ -681,6 +840,7 @@ export class MetalWarmPool {
       handle: vm.handle,
       assignedAt: now,
       lastTouchedAt: now,
+      lastRealActivityAt: now,
       runtimeToken: env.RUNTIME_AUTH_SECRET,
       publishedSubdomain,
       // Provisional: a warm VM boots from the template. Promoted to 'backup'
@@ -718,33 +878,46 @@ export class MetalWarmPool {
       throw err
     }
 
+    // Overlay the project's durable WRITABLE STATE (database + uploads) on top
+    // of the source we just hydrated. Without this a cold boot restores code
+    // over an empty database — which is how a rootfs rebuild (invalidating every
+    // snapshot) silently destroyed a user's data. Runs for every project, not
+    // just published ones.
+    //
+    // Best-effort by design, but a FAILURE is what makes this VM dangerous: it
+    // is now running on whatever database the source archive happened to carry
+    // (usually an empty one), while a real archive still sits in S3. Marking it
+    // untrusted is what stops that empty database from being exported over the
+    // user's data — the exact incident this subsystem exists to prevent.
+    try {
+      const d = await this.hydrateProjectData(projectId, vm.handle, env)
+      if (d.hydrated) {
+        a.dataParentEtag = d.parentEtag
+        this.writeLive(a)
+      }
+      // Not hydrated + no error = no durable archive exists yet. Nothing to
+      // lose, so the VM keeps create-only rights and can seed the first one.
+    } catch (err: any) {
+      const reason = `writable-state hydrate failed at assign (${err?.message ?? err})`
+      this.distrustData(a, reason)
+      console.error(
+        `[pool] writable-state hydrate failed for ${projectId} — booting with the source's ` +
+          `database. This VM is marked UNTRUSTED and will NOT write to the durable archive:`,
+        err?.message ?? err,
+      )
+    }
+
     // Server-backed published VM: overlay the live site's writable state
     // ({subdomain}/data.tar.gz) on top of the git-restored source so the app
     // boots with accumulated end-user data (not a fresh DB). Host-side — the
     // guest holds no S3 creds. Best-effort: a fresh/first publish has no archive.
+    // Applied last so a published site's live data wins over the dev snapshot.
     if (publishedSubdomain) {
       await this.hydratePublishedData(publishedSubdomain, vm.handle, env).catch((err) =>
         console.error(`[pool] published-data hydrate failed for ${publishedSubdomain} (fresh DB):`, err?.message ?? err),
       )
     }
     return a
-  }
-
-  /**
-   * Cold-start hydration: pull the project's durable source backup from S3
-   * (host-side — the guest has no S3 creds) and stream it to the guest's
-   * `/pool/hydrate` control endpoint, which extracts it over the template and
-   * rebuilds. Authenticated with the same RUNTIME_AUTH_SECRET the API injected
-   * into the guest via `/pool/assign`. No durable backup (a brand-new project)
-   * is a no-op — the template is the correct initial state.
-   */
-  /**
-   * Fetch the durable source backup (bytes + lineage ETag) for a project. A
-   * `protected` seam so tests can inject a canned archive (or `null`) without
-   * touching S3 or module mocks.
-   */
-  protected fetchArchive(projectId: string): Promise<WorkspaceArchive | null> {
-    return fetchWorkspaceArchive(projectId, this.cfg)
   }
 
   /**
@@ -764,24 +937,155 @@ export class MetalWarmPool {
     handle: FcVmHandle,
     env: Record<string, string>,
   ): Promise<{ hydrated: boolean; parentEtag?: string }> {
-    const archive = await this.fetchArchive(projectId)
-    if (!archive) {
+    const ref = await this.sourceRef(projectId)
+    if (!ref) {
       console.log(`[pool] no durable backup for ${projectId} — cold start keeps template`)
       return { hydrated: false }
     }
+    await this.applyArchive(handle, env, ref, `${projectId} source`)
+    console.log(
+      `[pool] hydrated ${projectId} from durable backup (${ref.bytes} bytes, etag=${ref.etag ?? 'none'})`,
+    )
+    return { hydrated: true, parentEtag: ref.etag ?? undefined }
+  }
+
+  /**
+   * Describe the durable source backup without downloading it. A `protected`
+   * seam so tests can supply a canned reference without touching S3.
+   */
+  protected sourceRef(projectId: string): Promise<ArchiveRef | null> {
+    return describeWorkspaceArchive(projectId, this.cfg, PRESIGN_TTL_SEC)
+  }
+
+
+  /**
+   * Get an archive into the guest's workspace, preferring the guest to PULL it.
+   *
+   * Pushing bytes cannot work at multi-gigabyte sizes: Bun.serve accumulates a
+   * request body in memory whenever the handler reads slower than the wire
+   * delivers it (+2423 MB of RSS for a 1 GB body against +94 MB when the reader
+   * keeps up), and `tar` never keeps up. That is what panicked the guest kernel
+   * on a 2 GB cold boot — "Out of memory and no killable processes" — with the
+   * host's careful chunking making no difference, because the accumulation
+   * happens below the guest's handler.
+   *
+   * So the host hands over a short-lived presigned URL and the guest pulls it
+   * through `curl` into `tar`, where a kernel pipe supplies the backpressure.
+   * Neither side holds the archive, and the host no longer downloads it at all.
+   *
+   * What the URL POINTS AT is then a separate question, and the answer is
+   * preferably this host. A guest pulls on one connection, and this object
+   * store's slow mode is per-connection — 1.5-10.6 MB/s measured on real cold
+   * boots, against an edge that gives up at ~100 s. The host can fetch the same
+   * object several parts at a time and serve it over the tap link as one
+   * ordinary stream, so the guest is unchanged and only the connections move.
+   * When the proxy declines — no ranged reads, a small archive, or the host
+   * already at its limit — this falls back to the presigned URL and behaves
+   * exactly as it did before.
+   *
+   * The push remains for one case: a guest whose runtime predates the pull
+   * endpoint answers 404, and during that rollout window the old path is still
+   * the correct thing to do.
+   */
+  private async applyArchive(
+    handle: FcVmHandle,
+    env: Record<string, string>,
+    ref: ArchiveRef,
+    what: string,
+  ): Promise<void> {
     const token = env.RUNTIME_AUTH_SECRET
+    const auth = token ? { Authorization: `Bearer ${token}` } : {}
+    const budgetMs = this.hydrateBudgetMs(ref.bytes)
+
+    const proxied = this.hydrateProxy.mint({
+      hostIp: handle.net?.hostIp,
+      guestIp: handle.guestIp,
+      size: ref.bytes,
+      label: what,
+      range: ref.range,
+    })
+    // Proxy first when we have one, then the presigned URL. Ordered rather
+    // than chosen, so anything the proxy gets wrong costs a retry instead of
+    // the boot: it is new code in front of every cold boot, and the path it
+    // replaces still works.
+    const candidates = [proxied, ref.url].filter((u): u is string => !!u)
+
+    for (const [i, url] of candidates.entries()) {
+      const res = await fetch(`${handle.agentUrl}/pool/hydrate-url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ url, bytes: ref.bytes, timeoutMs: budgetMs }),
+        // The guest holds the transfer open for the whole pull, so the host's
+        // own deadline has to cover it with room to answer.
+        signal: AbortSignal.timeout(budgetMs + 30_000),
+      })
+      if (res.ok) return
+
+      // 404 is the guest saying it has no pull endpoint at all, which no other
+      // URL will fix — stop and push.
+      if (res.status === 404) {
+        console.log(`[pool] guest has no pull endpoint — pushing ${what} instead`)
+        break
+      }
+      const detail = await res.text()
+      const last = i === candidates.length - 1
+      if (last) throw new Error(`/pool/hydrate-url (${what}) failed (${res.status}): ${detail}`)
+      console.warn(
+        `[pool] host-served hydrate of ${what} failed (${res.status}): ${detail} — retrying direct from the store`,
+      )
+    }
+
+    const bytes = await ref.load()
     const res = await fetch(`${handle.agentUrl}/pool/hydrate`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/gzip',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: archive.bytes,
-      signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
-    })
-    if (!res.ok) throw new Error(`/pool/hydrate failed (${res.status}): ${await res.text()}`)
-    console.log(`[pool] hydrated ${projectId} from durable backup (${archive.bytes.byteLength} bytes, etag=${archive.etag ?? 'none'})`)
-    return { hydrated: true, parentEtag: archive.etag ?? undefined }
+      headers: { 'Content-Type': 'application/gzip', ...auth },
+      ...this.archiveBody(bytes),
+      signal: AbortSignal.timeout(this.hydrateBudgetMs(bytes.byteLength)),
+    } as any)
+    if (!res.ok) throw new Error(`/pool/hydrate (${what}) failed (${res.status}): ${await res.text()}`)
+  }
+
+  /**
+   * Send an archive to the guest as a CHUNKED body rather than a sized one.
+   *
+   * Only the push fallback uses this. Bun.serve buffers a request body whole
+   * when Content-Length is set, no matter what the handler does with it —
+   * +1978 MB of RSS for a 1 GB body against +91 MB for the same bytes sent
+   * chunked — so passing a Uint8Array here would be strictly worse. It does not
+   * make the push safe at any size (see {@link applyArchive}); it makes the
+   * push as cheap as a push can be.
+   */
+  protected archiveBody(bytes: Uint8Array): { body: ReadableStream<Uint8Array>; duplex: 'half' } {
+    const CHUNK = 1024 * 1024
+    let offset = 0
+    return {
+      body: new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (offset >= bytes.byteLength) return controller.close()
+          const end = Math.min(offset + CHUNK, bytes.byteLength)
+          controller.enqueue(bytes.subarray(offset, end))
+          offset = end
+        },
+      }),
+      duplex: 'half',
+    }
+  }
+
+  /**
+   * Hydrate deadline for an archive of `bytes`: a fixed allowance for the
+   * round trip plus a per-MiB term for actually moving and extracting it.
+   *
+   * A single flat timeout cannot serve both ends of this distribution — the
+   * median project is 0.7 MB and the largest is 1.8 GB. The flat 60 s was
+   * comfortable for the former and, on a busy host, not always enough for the
+   * latter; because hydrate is fail-closed, falling short does not produce a
+   * slow boot but a project that will not open.
+   */
+  protected hydrateBudgetMs(bytes: number): number {
+    const perMiB = this.cfg.hydrateTimeoutPerMiBMs
+    if (!perMiB || bytes <= 0) return this.cfg.hydrateTimeoutMs
+    const want = this.cfg.hydrateTimeoutMs + Math.ceil(bytes / (1024 * 1024)) * perMiB
+    return Math.min(want, HYDRATE_BUDGET_CEILING_MS)
   }
 
   /**
@@ -851,6 +1155,13 @@ export class MetalWarmPool {
       adoptWhenUnknown: a.workspaceOrigin === 'snapshot',
     })
     switch (outcome.status) {
+      case 'promoted':
+        metrics.inc(M.backupTemplatePromotion)
+        console.log(
+          `[pool] promoted real source over a template-shaped backup for ${a.projectId} ` +
+            `(${bytes.byteLength} bytes); replaced placeholder kept at ${outcome.supersededKey}`,
+        )
+      // falls through — a promotion anchors lineage exactly like a normal write
       case 'created':
       case 'written':
       case 'adopted':
@@ -883,16 +1194,240 @@ export class MetalWarmPool {
     }
   }
 
+  // --- per-project writable-state durability (database + uploads) ----------
+  // Source durability above persists code. This persists the runtime state that
+  // code operates on, for EVERY project, because a snapshot is not a backup: a
+  // rootfs rebuild invalidates every snapshot at once, and the cold boot that
+  // follows restores source over an empty database.
+
+  /**
+   * Pull the guest's packed writable state over the control channel.
+   *
+   * `knownTag` is the guest's own change fingerprint from the previous export.
+   * Passing it back lets the guest answer 304 without snapshotting its
+   * database or packing anything, which is what makes a short export interval
+   * affordable for the many projects that are simply idle.
+   *
+   * Returns 'unchanged' for that 304, or null when the guest has nothing
+   * writable at all (204) — a static app, or a workspace whose database has not
+   * been created. `protected` so tests can inject bytes without a live guest.
+   */
+  protected async fetchDataExport(
+    handle: FcVmHandle,
+    token?: string,
+    knownTag?: string,
+  ): Promise<{ bytes: Uint8Array; tag: string | null } | 'unchanged' | 'unsupported' | null> {
+    const res = await fetch(`${handle.agentUrl}/pool/export-data`, {
+      method: 'POST',
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(knownTag ? { 'If-None-Match': knownTag } : {}),
+      },
+      signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
+    })
+    if (res.status === 304) return 'unchanged'
+    if (res.status === 204) return null
+    // A guest from before this endpoint existed. Distinguished from a real
+    // failure because it is permanent for this VM and must not be retried.
+    if (res.status === 404) return 'unsupported'
+    if (!res.ok) throw new Error(`/pool/export-data failed (${res.status}): ${await res.text()}`)
+    const buf = await res.arrayBuffer()
+    if (!buf.byteLength) return null
+    return { bytes: new Uint8Array(buf), tag: res.headers.get('etag') }
+  }
+
+  /** Guarded (conditional) upload of writable state. `protected` for tests. */
+  protected uploadDataGuarded(
+    projectId: string,
+    bytes: Uint8Array,
+    opts: { lineage: DataLineage; preserveOnRefusal?: boolean },
+  ): Promise<DataWriteOutcome> {
+    return uploadProjectDataGuarded(projectId, bytes, opts, this.cfg)
+  }
+
+  /**
+   * Cold-start hydration of writable state: pull `{projectId}/project-data.tar.gz`
+   * and stream it to the guest's `/pool/hydrate`, which extracts it over the
+   * source tree. The archive is rooted at the workspace dir (`prisma/dev.db`,
+   * `uploads/`), so it overlays cleanly on the source we hydrated first.
+   *
+   * Returns the archive's ETag so the caller can stamp lineage — that stamp is
+   * what later authorizes this VM to overwrite the archive.
+   */
+  private async hydrateProjectData(
+    projectId: string,
+    handle: FcVmHandle,
+    env: Record<string, string>,
+  ): Promise<{ hydrated: boolean; parentEtag?: string }> {
+    const ref = await this.projectDataRef(projectId)
+    if (!ref) {
+      console.log(`[pool] no durable writable state for ${projectId} — using the source's database`)
+      return { hydrated: false }
+    }
+    await this.applyArchive(handle, env, ref, `${projectId} writable state`)
+    console.log(
+      `[pool] hydrated writable state for ${projectId} ` +
+        `(${ref.bytes} bytes, etag=${ref.etag ?? 'none'})`,
+    )
+    return { hydrated: true, parentEtag: ref.etag ?? undefined }
+  }
+
+  /** Describe the durable writable-state archive. `protected` for tests. */
+  protected projectDataRef(projectId: string): Promise<ArchiveRef | null> {
+    return describeProjectDataArchive(projectId, this.cfg, PRESIGN_TTL_SEC)
+  }
+
+  /**
+   * The data ETag safe to freeze into a snapshot — none for an untrusted VM.
+   *
+   * A VM distrusted after a failed precondition still holds the ETag it used
+   * to descend from. Stamping that into a snapshot would let the resumed VM
+   * claim a descent its database no longer has, laundering untrusted state
+   * back into a writer. A resume with no stamp is merely create-only, which
+   * cannot overwrite anything.
+   */
+  private trustedDataEtag(a: AssignedVm): string | undefined {
+    return a.dataUntrustedReason ? undefined : a.dataParentEtag
+  }
+
+  /** What this VM is entitled to do to the durable writable-state archive. */
+  protected dataLineageOf(a: AssignedVm): DataLineage {
+    if (a.dataUntrustedReason) return { kind: 'untrusted', reason: a.dataUntrustedReason }
+    if (a.dataParentEtag) return { kind: 'descends', etag: a.dataParentEtag }
+    return { kind: 'create-only' }
+  }
+
+  /**
+   * Mark a VM's database provenance as bad, so its exports stop reaching the
+   * durable archive. Sticky for the life of the assignment: once we cannot
+   * prove what this database descends from, no later export makes it provable.
+   */
+  private distrustData(a: AssignedVm, reason: string): void {
+    if (a.dataUntrustedReason === reason) return
+    a.dataUntrustedReason = reason
+    this.writeLive(a)
+  }
+
+  /**
+   * Pull the guest's CURRENT writable state and upload it under the guard.
+   *
+   * Serialized per project: the periodic exporter and `suspend()` both call
+   * this, and two concurrent exports of the same project would each carry the
+   * same lineage, so whichever landed second would fail its precondition and
+   * discard a perfectly good — and probably fresher — export.
+   *
+   * `final` marks the last export of an assignment (suspend). It is what
+   * decides whether refused bytes are worth quarantining; see
+   * `uploadProjectDataGuarded`.
+   *
+   * Returns true when something was written, false when skipped, unchanged,
+   * refused, or there was nothing to persist.
+   */
+  async saveProjectDataToStore(a: AssignedVm, opts: { final?: boolean } = {}): Promise<boolean> {
+    return this.dataFlight.run(a.projectId, () => this.saveProjectDataInner(a, opts))
+  }
+
+  private async saveProjectDataInner(
+    a: AssignedVm,
+    opts: { final?: boolean },
+  ): Promise<boolean> {
+    const lineage = this.dataLineageOf(a)
+
+    // An untrusted VM can never write, so there is no point packing a database
+    // and shipping it across the control channel to find that out. The only
+    // exception is the final export, whose bytes we keep for recovery.
+    if (lineage.kind === 'untrusted' && !opts.final) {
+      metrics.inc(M.dataRefused)
+      return false
+    }
+
+    // The guest short-circuits on an unchanged tag, so an idle project costs
+    // one round-trip with no snapshot, no packing and no transfer.
+    const known = this.dataTags.get(a.projectId)
+    const exported = await this.fetchDataExport(a.handle, a.runtimeToken, known)
+    if (exported === 'unchanged') {
+      metrics.inc(M.dataUnchanged)
+      return false
+    }
+    if (exported === 'unsupported') {
+      if (!a.dataExportUnsupported) {
+        a.dataExportUnsupported = true
+        metrics.inc(M.dataUnsupported)
+        console.log(
+          `[pool] guest for ${a.projectId} predates /pool/export-data — ` +
+            `its writable state is not durable until the VM is recycled`,
+        )
+      }
+      return false
+    }
+    if (!exported) return false
+    const { bytes, tag } = exported
+
+    const outcome = await this.uploadDataGuarded(a.projectId, bytes, {
+      lineage,
+      preserveOnRefusal: opts.final === true,
+    })
+    switch (outcome.status) {
+      case 'created':
+      case 'written': {
+        // Re-anchor lineage to what we just wrote, from the PUT's own response,
+        // so the next write's precondition matches without a second round-trip.
+        a.dataParentEtag = outcome.etag ?? a.dataParentEtag
+        a.dataUntrustedReason = undefined
+        this.writeLive(a)
+        if (tag) this.dataTags.set(a.projectId, tag)
+        console.log(
+          `[pool] saved writable state for ${a.projectId} ` +
+            `(${bytes.byteLength} bytes, ${outcome.status}, etag=${outcome.etag ?? 'none'})`,
+        )
+        return true
+      }
+      case 'conflict': {
+        metrics.inc(M.dataConflict)
+        // The archive is not the one this workspace descends from, so nothing
+        // it exports later will be safe to write either. Distrust it now and
+        // stop paying for an export every cycle.
+        const why =
+          outcome.reason === 'raced-create'
+            ? `a durable archive already exists and this workspace cannot prove it descends from it`
+            : `its lineage (etag=${a.dataParentEtag ?? 'none'}) no longer matches the durable archive`
+        this.distrustData(a, why)
+        console.error(
+          `[pool] REFUSED to overwrite durable writable state for ${a.projectId} — ${why}. ` +
+            `Durable archive left intact` +
+            (outcome.quarantineKey ? `; export preserved at ${outcome.quarantineKey}` : '') +
+            `.`,
+        )
+        return false
+      }
+      case 'refused': {
+        metrics.inc(M.dataRefused)
+        console.error(
+          `[pool] writable state for ${a.projectId} NOT persisted — ${outcome.reason}. ` +
+            `This project is running without durability` +
+            (outcome.quarantineKey ? `; final export preserved at ${outcome.quarantineKey}` : '') +
+            `.`,
+        )
+        return false
+      }
+      case 'too-large':
+        metrics.inc(M.dataTooLarge)
+        console.error(
+          `[pool] writable state for ${a.projectId} is ${outcome.bytes} bytes, over the ` +
+            `${outcome.limit}-byte durability limit — NOT persisted. This project's data is ` +
+            `only as durable as its VM snapshot; it needs a real storage backend.`,
+        )
+        return false
+      case 'skipped':
+        return false
+    }
+  }
+
   // --- server-backed published writable-state durability -------------------
   // The metal analog of the Knative runtime's PublishedDataSync, done host-side
   // because the guest holds no S3 creds. Hydrate on cold boot; export
   // periodically + on suspend. All best-effort — the site still serves without
   // durability, it just cold-boots a fresh DB.
-
-  /** Fetch a published subdomain's writable-state archive. `protected` for tests. */
-  protected fetchPublishedData(subdomain: string): Promise<Uint8Array | null> {
-    return fetchPublishedDataArchive(subdomain, this.cfg)
-  }
 
   /** Upload a published subdomain's writable-state archive. `protected` for tests. */
   protected uploadPublishedData(subdomain: string, bytes: Uint8Array): Promise<boolean> {
@@ -904,26 +1439,21 @@ export class MetalWarmPool {
     handle: FcVmHandle,
     env: Record<string, string>,
   ): Promise<void> {
-    const archive = await this.fetchPublishedData(subdomain)
-    if (!archive) {
+    const ref = await this.publishedDataRef(subdomain)
+    if (!ref) {
       console.log(`[pool] no published-data archive for ${subdomain} — booting fresh DB`)
       return
     }
-    const token = env.RUNTIME_AUTH_SECRET
-    // Reuse the guest's /pool/hydrate control endpoint: it extracts a tar over
-    // the workspace tree, so a data.tar.gz rooted at the writable paths
-    // (prisma/dev.db, uploads/) overlays cleanly on top of the git-restored source.
-    const res = await fetch(`${handle.agentUrl}/pool/hydrate`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/gzip',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: archive,
-      signal: AbortSignal.timeout(this.cfg.hydrateTimeoutMs),
-    })
-    if (!res.ok) throw new Error(`/pool/hydrate (data) failed (${res.status}): ${await res.text()}`)
-    console.log(`[pool] hydrated published-data for ${subdomain} (${archive.byteLength} bytes)`)
+    // Goes through the same hydrate path as the other overlays: it extracts a
+    // tar over the workspace tree, so a data.tar.gz rooted at the writable
+    // paths (prisma/dev.db, uploads/) lands cleanly on the restored source.
+    await this.applyArchive(handle, env, ref, `${subdomain} published data`)
+    console.log(`[pool] hydrated published-data for ${subdomain} (${ref.bytes} bytes)`)
+  }
+
+  /** Describe a published subdomain's writable-state archive. `protected` for tests. */
+  protected publishedDataRef(subdomain: string): Promise<ArchiveRef | null> {
+    return describePublishedDataArchive(subdomain, this.cfg, PRESIGN_TTL_SEC)
   }
 
   /**
@@ -963,6 +1493,56 @@ export class MetalWarmPool {
    * periodic exporter loop so long-running always-on sites persist end-user
    * writes without waiting for a suspend (which may never come). Best-effort.
    */
+  /**
+   * Export writable state for every live VM — driven by the same periodic
+   * exporter loop as published data. The suspend-time export alone is not
+   * enough: a host that panics, is power-cycled, or has its VMs killed never
+   * suspends, and a long-lived always-on project may go days without one.
+   * Best-effort; unchanged databases are skipped by the guest's change tag.
+   */
+  async exportAllProjectData(): Promise<number> {
+    let n = 0
+    const now = Date.now()
+    for (const a of this.assigned.values()) {
+      // Permanently unable, or backing off from a run of failures. Both are
+      // about not hammering — a guest whose agent is gone does not recover
+      // because we asked it again 120 seconds later.
+      if (a.dataExportUnsupported) continue
+      if (a.dataExportRetryAfter && now < a.dataExportRetryAfter) continue
+
+      try {
+        const wrote = await this.saveProjectDataToStore(a)
+        // Reaching here at all means the guest answered, so the project is
+        // healthy whether or not there was anything new to write.
+        a.dataExportFailures = 0
+        a.dataExportRetryAfter = undefined
+        if (wrote) n++
+      } catch (err: any) {
+        const fails = (a.dataExportFailures ?? 0) + 1
+        const wait = this.dataExportBackoffMs(fails)
+        a.dataExportFailures = fails
+        a.dataExportRetryAfter = now + wait
+        // Log the first few, then only on the (now sparse) retries, so a
+        // permanently broken guest costs a handful of lines instead of one
+        // per project per cycle for as long as it lives.
+        if (fails <= 3 || fails % 10 === 0) {
+          console.error(
+            `[pool] periodic writable-state export for ${a.projectId} failed ` +
+              `(attempt ${fails}, next in ${Math.round(wait / 1000)}s):`,
+            err?.message ?? err,
+          )
+        }
+      }
+    }
+    return n
+  }
+
+  /** Exponential backoff for a failing guest, capped at 30 minutes. */
+  private dataExportBackoffMs(failures: number): number {
+    const base = this.cfg.projectDataExportIntervalMs
+    return Math.min(base * 2 ** Math.min(failures, 8), 30 * 60_000)
+  }
+
   async exportAllPublishedData(): Promise<number> {
     let n = 0
     for (const a of this.assigned.values()) {
@@ -996,6 +1576,14 @@ export class MetalWarmPool {
         console.error(`[pool] source backup for ${a.projectId} failed (snapshot still durable):`, err?.message ?? err),
       )
 
+      // Same for writable state (database + uploads), and for the same reason:
+      // the snapshot is not a backup. A rootfs rebuild invalidates every
+      // snapshot at once, and the cold boot that follows restores source only —
+      // so without this the user's data is gone.
+      await this.saveProjectDataToStore(a, { final: true }).catch((err) =>
+        console.error(`[pool] writable-state backup for ${a.projectId} failed:`, err?.message ?? err),
+      )
+
       // Server-backed published VM: also flush the live writable state to the
       // published-data bucket so a resume on a DIFFERENT host (snapshot miss)
       // — or a republish/data-push — sees the latest end-user data.
@@ -1021,6 +1609,7 @@ export class MetalWarmPool {
         lastAccessAt,
         rootfsIdentity: this.rootfsId,
         backupEtag: a.backupParentEtag,
+        dataEtag: this.trustedDataEtag(a),
       }
       this.suspended.set(projectId, s)
       this.writeIndex(s)
@@ -1065,6 +1654,7 @@ export class MetalWarmPool {
           baseIdentity: this.rootfsId,
           rootfsIdentity: this.rootfsId,
           backupEtag: a.backupParentEtag,
+          dataEtag: this.trustedDataEtag(a),
           v: 1,
         }
         await this.heavy
@@ -1100,6 +1690,7 @@ export class MetalWarmPool {
       lastAccessAt: s.lastAccessAt,
       rootfsIdentity: this.rootfsId,
       backupEtag: s.backupEtag,
+      dataEtag: s.dataEtag,
       v: 1,
     }
     this.index.put(e)
@@ -1183,6 +1774,7 @@ export class MetalWarmPool {
         suspendedAt: pulled.meta.createdAt,
         lastAccessAt: Date.now(),
         backupEtag: pulled.meta.backupEtag,
+        dataEtag: pulled.meta.dataEtag,
       }
       source = 'store'
     }
@@ -1214,6 +1806,7 @@ export class MetalWarmPool {
       handle,
       assignedAt: now,
       lastTouchedAt: now,
+      lastRealActivityAt: now,
       restoredFrom: { vmstate: s.snapshot.snapshotPath, mem: s.snapshot.memFilePath },
       // Carry the runtime token so /pool/export (source backup on suspend) and
       // adopt-on-restart keep working after a resume, not just after an assign.
@@ -1227,6 +1820,9 @@ export class MetalWarmPool {
       // (saveBackupToStore's `adoptWhenUnknown` handles that migration case).
       workspaceOrigin: 'snapshot',
       backupParentEtag: s.backupEtag,
+      // The resumed guest's database is the one frozen in the snapshot, which
+      // descends from this archive — so its next export may overwrite it.
+      dataParentEtag: s.dataEtag,
     }
     this.assigned.set(projectId, a)
     this.writeLive(a)
@@ -1255,10 +1851,17 @@ export class MetalWarmPool {
   /**
    * Fold real user traffic into idle tracking. User requests reach the guest
    * over DNAT and never touch the node-agent, so without this the reaper/GC
-   * would suspend or evict busy projects. We poll each assigned guest's
-   * /pool/activity; a newer lastRequestAt (or a failed poll — fail open) bumps
-   * lastTouchedAt. Best-effort; a guest without the endpoint is treated as
-   * quietly active only when the poll times out, not on a clean 404.
+   * would suspend or evict busy projects. Best-effort; a guest without the
+   * endpoint is treated as quietly active only when the poll times out, not on a
+   * clean 404.
+   *
+   * Two clocks come out of this, and the difference is the whole point:
+   *   - `lastTouchedAt` moves on ANY sign of life, including a failed poll
+   *     (fail open) and the guest's catch-all `lastRequestAt`.
+   *   - `lastRealActivityAt` — what the reaper gates on — moves only on the
+   *     guest's per-class user signals. `lastRequestAt` cannot move it, because
+   *     the host's own export sweeps hit every assigned VM every 120s and would
+   *     hold the entire fleet resident forever.
    */
   async pollActivity(): Promise<void> {
     if (!this.cfg.activityPoll) return
@@ -1285,19 +1888,61 @@ export class MetalWarmPool {
           // Cache live-stream count so reapIdle can skip a project mid-generation
           // even when no new HTTP request has bumped lastRequestAt for a while.
           a.activeStreams = typeof body.activeStreams === 'number' ? body.activeStreams : 0
-          if (a.activeStreams > 0) a.lastTouchedAt = now // an active turn is activity
-          if (a.lastActivityAt === undefined) a.lastActivityAt = last
-          if (last > a.lastActivityAt) {
-            a.lastActivityAt = last
-            a.lastTouchedAt = now // real traffic since we last looked
+          if (a.activeStreams > 0) {
+            a.lastTouchedAt = now // an active turn is activity
+            a.lastRealActivityAt = now
           }
-          // Per-class liveness (observability only — does NOT gate the reaper).
-          // Fold the guest's app/agent classification into the assigned entry so
-          // the fleet can distinguish a live app with real users from an idle
-          // editor tab. Null/absent means "no request of that class yet".
-          if (typeof body.lastAppRequestAt === 'number') a.lastAppRequestAt = body.lastAppRequestAt
+          // Did the catch-all counter move since the previous poll? Captured
+          // before we overwrite it, because the legacy fallback below needs it.
+          const prevSeen = a.lastActivityAt
+          const catchAllAdvanced = prevSeen !== undefined && last > prevSeen
+          a.lastActivityAt = last
+          if (catchAllAdvanced) {
+            a.lastTouchedAt = now // something reached the guest since we last looked
+          }
+
+          // Per-class liveness. `lastRequestAt` above counts EVERY request the
+          // guest served, which includes our own export sweeps hitting every VM
+          // every 120s — so it can only move `lastTouchedAt`, never the reaper's
+          // clock. These two fields are the guest's own "a user did this"
+          // classification, and they are what gates suspension.
+          //
+          // `null` = supported but never happened; absent = an older runtime that
+          // cannot classify, in which case fall back to the catch-all so we never
+          // suspend a VM that might be serving users we cannot see.
+          const appAt = body.lastAppRequestAt
+          const agentAt = body.lastAgentRequestAt
+          const reportsPerClass = appAt !== undefined || agentAt !== undefined
+          // First look at this guest (fresh assign, or adopt after a restart):
+          // record the baseline WITHOUT counting it. A two-day-old app request is
+          // history, not activity, and treating it as the latter would hand every
+          // VM a fresh window on every agent restart.
+          const baselining = reportsPerClass && a.perClassActivity !== true
+          if (reportsPerClass) a.perClassActivity = true
+
+          if (typeof appAt === 'number') {
+            const advanced = appAt > (a.lastAppRequestAt ?? 0)
+            a.lastAppRequestAt = appAt
+            if (advanced && !baselining) {
+              a.lastTouchedAt = now
+              a.lastRealActivityAt = now // an end user hit the app
+            }
+          }
+          if (typeof agentAt === 'number') {
+            const advanced = agentAt > (a.lastAgentRequestAt ?? 0)
+            a.lastAgentRequestAt = agentAt
+            if (advanced && !baselining) {
+              a.lastTouchedAt = now
+              a.lastRealActivityAt = now // someone talked to the agent
+            }
+          }
           if (typeof body.appRequestCount === 'number') a.appRequestCount = body.appRequestCount
-          if (typeof body.lastAgentRequestAt === 'number') a.lastAgentRequestAt = body.lastAgentRequestAt
+
+          // Legacy runtime: no per-class signal exists, so the catch-all is the
+          // best available proxy for a user and must keep the VM alive.
+          if (!a.perClassActivity && catchAllAdvanced) {
+            a.lastRealActivityAt = now
+          }
         } catch {
           a.lastTouchedAt = now // fail open: never evict on missing data
         }
@@ -1339,8 +1984,11 @@ export class MetalWarmPool {
     // Always-on projects (paid tiers) are never idle-suspended — the parity for
     // Knative's min-scale=1. They still resume fine if the agent restarts, but
     // during normal operation they stay resident.
+    // Gate on guest-observed activity, not lastTouchedAt: see
+    // `AssignedVm.lastRealActivityAt`. Falling back to assignedAt keeps a VM
+    // that has never reported activity on a window measured from placement.
     const stale = [...this.assigned.values()].filter(
-      (a) => !a.alwaysOn && now - a.lastTouchedAt >= idleMs,
+      (a) => !a.alwaysOn && now - (a.lastRealActivityAt ?? a.assignedAt) >= idleMs,
     )
     const done: string[] = []
     for (const a of stale) {
@@ -1443,6 +2091,7 @@ export class MetalWarmPool {
   async gcSweep(opts: { force?: boolean } = {}): Promise<GcReport> {
     metrics.inc(M.gcRuns)
     const orphansRemoved = this.reclaimOrphans()
+    const staleReclaim = this.reclaimStaleSnapshots()
 
     const disk = this.disk()
     const evict: string[] = []
@@ -1485,20 +2134,72 @@ export class MetalWarmPool {
       if (stale && this.store.kind !== 'none') durableRemoved.push(projectId)
     }
 
+    bytesReclaimed += staleReclaim.bytes
+
     metrics.inc(M.gcEvicted, evict.length)
     metrics.inc(M.gcBytesReclaimed, bytesReclaimed)
     metrics.inc(M.gcOrphansRemoved, orphansRemoved)
     metrics.inc(M.gcDurableRemoved, durableRemoved.length)
+    metrics.inc(M.gcStaleReclaimed, staleReclaim.projectIds.length)
     this.publishGauges()
 
     const after = this.disk()
-    if (evict.length || orphansRemoved) {
+    if (evict.length || orphansRemoved || staleReclaim.projectIds.length) {
       console.log(
         `[pool] gc: evicted=${evict.length} durableDropped=${durableRemoved.length} orphans=${orphansRemoved} ` +
-          `reclaimed=${(bytesReclaimed / 1e9).toFixed(2)}GB used=${after.usedPct.toFixed(1)}%`,
+          `staleReclaimed=${staleReclaim.projectIds.length} reclaimed=${(bytesReclaimed / 1e9).toFixed(2)}GB used=${after.usedPct.toFixed(1)}%`,
       )
     }
-    return { triggered: decision.triggered, evicted: evict, durableRemoved, orphansRemoved, bytesReclaimed, disk: after }
+    return {
+      triggered: decision.triggered,
+      evicted: evict,
+      durableRemoved,
+      staleReclaimed: staleReclaim.projectIds,
+      orphansRemoved,
+      bytesReclaimed,
+      disk: after,
+    }
+  }
+
+  /**
+   * Drop locally-cached snapshots that this host can never restore, because
+   * they were taken against a different golden rootfs.
+   *
+   * `resume()` already refuses these one at a time, so nothing here changes
+   * what a project does on open — it only stops the corpse from occupying the
+   * disk until someone happens to open that particular project. Until now the
+   * only other path out was the LRU sweep, which ranks them by last access
+   * alongside snapshots that still work: a rootfs rebuild therefore stranded
+   * the entire cache, and it drained a project at a time as users returned.
+   * Measured across the four production hosts, roughly 90% of every cache was
+   * in this state — about 15.9 TB that could not have served a single wake.
+   *
+   * Only the LOCAL copy goes. The durable store keeps its own identity gate in
+   * `pull()`, and dropping S3 objects is a different decision with a different
+   * blast radius (`durableActiveWindowMs` owns that one).
+   *
+   * Bounded per sweep, following `reconcileOrphanDevices`: on a host holding
+   * thousands of these, unlinking every multi-gigabyte memory file in one pass
+   * would stall the GC timer behind a burst of I/O. The backlog drains over a
+   * few minutes of sweeps instead.
+   */
+  private reclaimStaleSnapshots(max = STALE_RECLAIM_PER_SWEEP): { projectIds: string[]; bytes: number } {
+    const projectIds: string[] = []
+    let bytes = 0
+    for (const s of this.suspended.values()) {
+      if (projectIds.length >= max) break
+      if (!this.localSnapshotIsStale(s)) continue
+      const id = s.projectId
+      // Never race the paths that own the entry: a running VM is not suspended
+      // at all, and an in-flight open is already deciding this snapshot's fate.
+      if (this.assigned.has(id)) continue
+      if (this.openFlight.has(id) || this.suspendFlight.has(id)) continue
+      const b = this.entryBytes(s)
+      if (!this.evictLocal(id)) continue
+      projectIds.push(id)
+      bytes += b
+    }
+    return { projectIds, bytes }
   }
 
   /**
@@ -1544,6 +2245,28 @@ export class MetalWarmPool {
     } catch {
       /* ignore */
     }
+    // Release the /30 as well. A suspended VM keeps its tap so it can restore
+    // onto the same device cheaply, which means dropping the snapshot is the
+    // moment that device stops being wanted — and every caller here (eviction,
+    // stale reclaim, destroy) previously leaked it. Guarded because a resumed
+    // project can still carry a `suspended` entry pointing at the net its LIVE
+    // VM restored onto; tearing that down would cut a running guest's network.
+    if (!this.tapHeldByRunningVm(snap.net)) {
+      try {
+        this.mgr.releaseTap(snap.net)
+      } catch {
+        /* best-effort; the GC sweep retries from the host side */
+      }
+    }
+  }
+
+  /** Is a warm/assigned (running) VM currently attached to this /30's device? */
+  private tapHeldByRunningVm(net: VmNet): boolean {
+    const n = tapIndex(net)
+    if (n === null) return false
+    for (const vm of this.available) if (tapIndex(vm.handle.net) === n) return true
+    for (const a of this.assigned.values()) if (tapIndex(a.handle.net) === n) return true
+    return false
   }
 
   /**
@@ -1677,6 +2400,68 @@ export class MetalWarmPool {
     return this.mgr.reconcileOrphanRootfs(this.ownedRootfsVmIds(), ORPHAN_GRACE_MS)
   }
 
+  /**
+   * Tap indices this host legitimately owns: every warm and assigned VM (running,
+   * fd attached) plus every suspended one. A suspended VM has no process, so only
+   * this set stands between its device and the sweep — and while `restoreVM` would
+   * recreate the device anyway, the index must stay claimed: hand it to a fresh VM
+   * and the resume's `setupTap` deletes-then-recreates the device underneath that
+   * live guest ("Failed to write to tap: File descriptor in bad state").
+   *
+   * A VM mid-cold-boot is absent from all three — the manager's own reservation
+   * window and the NO-CARRIER check cover that gap.
+   */
+  private ownedTapIndices(): Set<number> {
+    const idx = new Set<number>()
+    const add = (net?: VmNet): void => {
+      const n = net ? tapIndex(net) : null
+      if (n !== null) idx.add(n)
+    }
+    for (const vm of this.available) add(vm.handle.net)
+    for (const a of this.assigned.values()) add(a.handle.net)
+    for (const s of this.suspended.values()) add(s.snapshot.net)
+    return idx
+  }
+
+  /**
+   * How much of the host's /30 space is occupied, straight from `ip link` rather
+   * than the GC's last sweep — so it is still the truth on a host with the GC
+   * turned off, which is exactly where a leak would run unchecked.
+   */
+  tapUsage(): { inUse: number; capacity: number } {
+    return { inUse: existingTapIndices().size, capacity: TAP_NET_CAPACITY }
+  }
+
+  /**
+   * Reclaim leaked `fctap<n>` devices (see
+   * FirecrackerVMManager.reconcileOrphanTaps). Driven by the GC timer. Returns
+   * the number reclaimed.
+   *
+   * This is the counterpart to the allocator's wrap-and-skip fix: that stopped a
+   * full address space from producing invalid IPs, this stops it from filling up
+   * in the first place. Without it a host degrades invisibly — every removed VM
+   * that didn't go through `stopVM` keeps its four addresses, and the only
+   * symptom is that spawns get slower to find a free index until there are none.
+   */
+  reapOrphanTaps(): number {
+    const { removed, suspected, inUse } = this.mgr.reconcileOrphanTaps(this.ownedTapIndices(), ORPHAN_GRACE_MS)
+    if (removed) {
+      metrics.inc(M.gcTapsReclaimed, removed)
+      console.warn(`[pool] reclaimed ${removed} leaked tap device(s) (${suspected} suspected this sweep)`)
+    }
+    metrics.gauge(M.tapsInUse, inUse)
+    metrics.gauge(M.tapCapacity, TAP_NET_CAPACITY)
+    metrics.gauge(M.tapUsedPct, +((inUse / TAP_NET_CAPACITY) * 100).toFixed(2))
+    // The address space filling up is what took production down, and it does so
+    // silently: nothing fails until the very last /30 is gone. Say so early.
+    if (inUse > TAP_NET_CAPACITY * 0.8) {
+      console.error(
+        `[pool] tap address space ${inUse}/${TAP_NET_CAPACITY} in use — new VMs will fail to get a /30 when full`,
+      )
+    }
+    return removed
+  }
+
   private publishGauges(): void {
     const disk = this.disk()
     metrics.gauge(M.diskUsedPct, +disk.usedPct.toFixed(2))
@@ -1688,6 +2473,24 @@ export class MetalWarmPool {
     metrics.gauge(M.assignedAppActive, cls.appActive)
     metrics.gauge(M.assignedAgentActive, cls.agentActive)
     metrics.gauge(M.assignedIdleTail, cls.idleTail)
+
+    // Only dm mode has exception stores to run out of; the other rootfs modes
+    // give each VM its own file and fail with an ordinary ENOSPC.
+    if (this.cfg.rootfsCow !== 'dm') return
+    const cow = this.mgr.sampleCowUsage()
+    metrics.gauge(M.cowInvalid, cow.invalid)
+    metrics.gauge(M.cowMaxUsedPct, +cow.maxUsedPct.toFixed(2))
+    metrics.gauge(M.cowNearLimit, cow.nearLimit)
+    if (cow.invalid > this.lastCowInvalid) {
+      // Worth a line in the journal as well as a gauge: by the time anyone
+      // reads the graph the VM is long gone, and this is the only record that
+      // its rootfs died rather than the guest crashing on its own.
+      console.error(
+        `[pool] ${cow.invalid} dm CoW store(s) invalidated by the kernel — those VMs cannot ` +
+          `write to their root device and must be recycled`,
+      )
+    }
+    this.lastCowInvalid = cow.invalid
   }
 
   /**
@@ -1834,6 +2637,9 @@ export class MetalWarmPool {
         url: a.handle.agentUrl,
         vmId: a.handle.id,
         idleMs: now - a.lastTouchedAt,
+        // What reapIdle actually compares against idleSuspendMs. Diverges from
+        // idleMs by however much routing polls / fail-open have touched the VM.
+        realIdleMs: now - (a.lastRealActivityAt ?? a.assignedAt),
         // Per-class liveness (see AssignedVm). `*IdleMs: null` = no request of
         // that class observed yet; `activeStreams>0` = an agent turn in flight.
         activeStreams: a.activeStreams ?? 0,
